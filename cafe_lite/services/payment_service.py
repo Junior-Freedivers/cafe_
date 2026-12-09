@@ -1,0 +1,68 @@
+"""Оплата заказа: создание ПКО и перевод заказа в «оплачен» в одной транзакции."""
+from __future__ import annotations
+
+import logging
+
+from cafe_lite.db import Database
+from cafe_lite.models import Order, OrderStatus, PaymentMethod, User
+from cafe_lite.repositories import OrderRepository, ReceiptRepository
+from cafe_lite.services.clock import Clock
+from cafe_lite.services.errors import BusinessRuleError, NotFoundError, PermissionDenied
+from cafe_lite.services.order_status import is_allowed
+from cafe_lite.services.permissions import Action, require
+
+log = logging.getLogger(__name__)
+
+
+class PaymentService:
+    def __init__(self, db: Database, clock: Clock) -> None:
+        self._db = db
+        self._clock = clock
+
+    def pay_order(self, actor: User, order_id: int, method: PaymentMethod) -> Order:
+        """Единственный способ перевести заказ в «оплачен».
+
+        ПКО и смена статуса записываются в одной транзакции: при любой ошибке
+        не сохраняется ни то, ни другое. Возвращает оплаченный заказ с ПКО.
+        """
+        if not isinstance(method, PaymentMethod):
+            raise BusinessRuleError("Выберите способ оплаты: наличный или безналичный.")
+        with self._db.transaction() as conn:
+            waiter = require(conn, actor, Action.PAY_ORDER)
+            orders = OrderRepository(conn)
+            order = orders.get(order_id)
+            if order is None:
+                raise NotFoundError("Заказ не найден.")
+            if order.waiter_id != waiter.id:
+                raise PermissionDenied("Принять оплату можно только по своему заказу.")
+            if order.status == OrderStatus.PAID:
+                raise BusinessRuleError("Заказ уже оплачен.")
+            if not is_allowed(order.status, OrderStatus.PAID, waiter.role):
+                raise BusinessRuleError(
+                    f"Оплатить можно только готовый заказ. Текущий статус: «{order.status.label}»."
+                )
+            amount = order.total_kop
+            if amount <= 0:
+                raise BusinessRuleError("Сумма заказа должна быть больше нуля.")
+
+            now = self._clock.now()
+            receipts = ReceiptRepository(conn)
+            number = receipts.next_number()
+            receipts.add(
+                number=number,
+                order_id=order.id,
+                amount_kop=amount,
+                payment_method=method,
+                waiter_id=waiter.id,
+                created_at=now,
+            )
+            order.status = OrderStatus.PAID
+            order.paid_at = now
+            order.updated_at = now
+            orders.update(order)
+            log.info("%s принял оплату заказа %d: ПКО № %d, %d коп., %s",
+                     waiter.login, order.id, number, amount, method)
+        with self._db.read() as conn:
+            paid = OrderRepository(conn).get(order_id)
+            assert paid is not None
+            return paid
